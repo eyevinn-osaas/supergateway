@@ -1,0 +1,140 @@
+{{- $healthPath := include "supergateway.healthPath" . }}
+{{- $apiKeySecret := include "supergateway.apiKeySecret" . }}
+{{- $tokens := include "supergateway.persistence" . }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "supergateway.fullname" . }}
+  labels:
+    {{- include "supergateway.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  {{- with .Values.strategy }}
+  strategy:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "supergateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "supergateway.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- /* The gateway reads its config and keys once, when it starts: a change to either starts new pods. */}}
+        checksum/config: {{ include "supergateway.config" . | sha256sum }}
+        {{- if and .Values.apiKey.keys (not .Values.apiKey.existingSecret) }}
+        checksum/api-keys: {{ join "\n" .Values.apiKey.keys | sha256sum }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- /* The gateway never calls the Kubernetes API. */}}
+      automountServiceAccountToken: false
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: supergateway
+          image: {{ include "supergateway.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config
+            - /etc/supergateway/config.json
+          ports:
+            - name: http
+              containerPort: {{ include "supergateway.port" . }}
+              protocol: TCP
+          {{- if or $apiKeySecret $tokens .Values.extraEnv }}
+          env:
+            {{- if $apiKeySecret }}
+            - name: SUPERGATEWAY_API_KEY_FILE
+              value: /etc/supergateway/api-keys/api-keys
+            {{- end }}
+            {{- if $tokens }}
+            {{- /* A directory the gateway makes in the volume, so it owns it, as the gateway requires. */}}
+            - name: SUPERGATEWAY_OAUTH_DIR
+              value: {{ printf "%s/oauth" (trimSuffix "/" .Values.persistence.mountPath) | quote }}
+            {{- end }}
+            {{- with .Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          {{- if $healthPath }}
+          {{- /* A health check of the server can take up to 10 seconds. */}}
+          readinessProbe:
+            httpGet:
+              path: {{ $healthPath | quote }}
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 15
+          livenessProbe:
+            {{- if include "supergateway.checksServer" . }}
+            tcpSocket:
+              port: http
+            {{- else }}
+            httpGet:
+              path: {{ $healthPath | quote }}
+              port: http
+            {{- end }}
+            periodSeconds: 10
+            timeoutSeconds: 5
+          {{- end }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/supergateway/config.json
+              subPath: config.json
+              readOnly: true
+            {{- if $apiKeySecret }}
+            - name: api-keys
+              mountPath: /etc/supergateway/api-keys
+              readOnly: true
+            {{- end }}
+            {{- if $tokens }}
+            - name: tokens
+              mountPath: {{ .Values.persistence.mountPath | quote }}
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "supergateway.fullname" . }}
+        {{- if $apiKeySecret }}
+        - name: api-keys
+          secret:
+            secretName: {{ $apiKeySecret }}
+            items:
+              - key: {{ ternary .Values.apiKey.existingSecretKey "api-keys" (not (empty .Values.apiKey.existingSecret)) }}
+                path: api-keys
+        {{- end }}
+        {{- if $tokens }}
+        - name: tokens
+          {{- if .Values.persistence.volume }}
+          {{- toYaml .Values.persistence.volume | nindent 10 }}
+          {{- else }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.persistence.existingClaim | default (include "supergateway.tokenClaim" .) | quote }}
+          {{- end }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

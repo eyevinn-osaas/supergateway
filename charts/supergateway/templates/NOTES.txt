@@ -1,0 +1,29 @@
+Supergateway serves the servers in your config at
+http://{{ include "supergateway.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }},
+each under its own path. The pod's log lists each server's URL:
+
+  kubectl logs --namespace {{ .Release.Namespace }} deployment/{{ include "supergateway.fullname" . }}
+
+To reach them from this machine at http://localhost:8000:
+
+  kubectl port-forward --namespace {{ .Release.Namespace }} service/{{ include "supergateway.fullname" . }} 8000:{{ .Values.service.port }}
+{{- if not (or .Values.apiKey.keys .Values.apiKey.existingSecret) }}
+
+No apiKey is set: anything that can reach the Service can use the servers
+the config gives no key of their own.
+{{- end }}
+{{- if include "supergateway.persistence" . }}
+
+OAuth sign-ins are kept on the tokens volume, in
+{{ .Values.persistence.mountPath | trimSuffix "/" }}/oauth. To sign in to a server from the pod
+(--oauthLoginMethod paste prints the address to open, then reads back the
+one the browser ends at; --oauthLoginMethod device signs in with a code
+instead, where the server offers it):
+
+  kubectl exec -it --namespace {{ .Release.Namespace }} deployment/{{ include "supergateway.fullname" . }} -- supergateway oauth login <server> --config /etc/supergateway/config.json --oauthLoginMethod paste
+{{- if and (gt (int .Values.replicaCount) 1) (include "supergateway.tokenClaim" .) (not (has "ReadWriteMany" .Values.persistence.accessModes)) }}
+
+replicaCount is {{ .Values.replicaCount }}, but the chart's token claim is not ReadWriteMany:
+pods on other nodes can't mount it. Use ReadWriteMany storage, or one replica.
+{{- end }}
+{{- end }}

@@ -2,142 +2,133 @@
 /**
  * index.ts
  *
- * Run MCP stdio servers over SSE
+ * Run MCP stdio servers over SSE, convert between stdio, SSE, WS.
  *
  * Usage:
- *   npx -y supergateway --port 8000 --stdio "npx -y @modelcontextprotocol/server-filesystem /some/folder"
+ *   # stdio→SSE
+ *   npx -y supergateway --stdio "npx -y @modelcontextprotocol/server-filesystem /" \
+ *                       --port 8000 --baseUrl http://localhost:8000 --ssePath /sse --messagePath /message
+ *
+ *   # SSE→stdio
+ *   npx -y supergateway --sse "https://mcp-server-ab71a6b2-cd55-49d0-adba-562bc85956e3.supermachine.app"
+ *
+ *   # stdio→WS
+ *   npx -y supergateway --stdio "npx -y @modelcontextprotocol/server-filesystem /" --outputTransport ws
+ *
+ *   # Streamable HTTP→stdio
+ *   npx -y supergateway --streamableHttp "https://mcp-server.example.com/mcp"
  */
 
-import express from 'express'
-import bodyParser from 'body-parser'
-import { spawn, ChildProcessWithoutNullStreams } from 'child_process'
-import yargs from 'yargs'
+// First, so that every module after it finds `crypto` on Node 18 too.
+import './lib/webCrypto.js'
+import { readFileSync } from 'node:fs'
 import { hideBin } from 'yargs/helpers'
-import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js'
-import { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js'
+import { parseCli, unknownArguments } from './cli.js'
+import { getLogger } from './lib/getLogger.js'
+import { invocation } from './invocation.js'
+import { isOAuthCommand } from './loginArguments.js'
+import { type Host, isOnStdio, launch, prepare } from './launch.js'
+import { exitWithError } from './exits.js'
+import { watchProcess } from './lib/exitWithProcess.js'
+import { onSignals, requestShutdown } from './lib/onSignals.js'
 
-async function main() {
-  const argv = yargs(hideBin(process.argv))
-    .option('port', {
-      type: 'number',
-      default: 8000,
-      description: 'Port to run on (default: 8000)'
-    })
-    .option('stdio', {
-      type: 'string',
-      demandOption: true,
-      description: 'Command that runs an MCP server over stdio'
-    })
-    .option('baseUrl', {
-      type: 'string',
-      default: '',
-      description: 'Base URL for the server'
-    })
-    .help()
-    .parseSync()
-
-  const PORT = argv.port
-  const STDIO_CMD = argv.stdio
-  const BASE_URL = argv.baseUrl
-
-  console.log('[supergateway] Starting...')
-  console.log('[supergateway] Supergateway is supported by Superinterface - https://superinterface.ai')
-  console.log(`[supergateway]  - port: ${PORT}`)
-  console.log(`[supergateway]  - stdio: ${STDIO_CMD}`)
-
-  if (BASE_URL) {
-    console.log(`[supergateway]  - baseUrl: ${BASE_URL}`)
-  }
-
-  const child: ChildProcessWithoutNullStreams = spawn(STDIO_CMD, { shell: true })
-
-  child.on('exit', (code, signal) => {
-    console.error(`[supergateway] Child process exited with code=${code}, signal=${signal}`)
-    process.exit(code ?? 1)
-  })
-
-  const server = new Server(
-    { name: 'supergateway', version: '1.0.0' },
-    { capabilities: {} }
+/**
+ * `supergateway oauth login …` and `supergateway oauth logout …`
+ * (isOAuthCommand says when a command line is one; `args` are the words
+ * after `oauth`). Its locks are let go on the way out, as the
+ * gateway's are: the process exits through `process.exit`, after a signal
+ * too. A first signal cancels a login under way; a second does not wait for
+ * it.
+ */
+async function account(args: string[]) {
+  const { runOAuthCommand } = await import('./loginCommand.js')
+  const controller = new AbortController()
+  ;(['SIGINT', 'SIGTERM', 'SIGHUP'] as const).forEach((signal) =>
+    process.on(signal, () => {
+      // Through process.exit, so the 'exit' handlers still let the locks go.
+      if (controller.signal.aborted) process.exit(1)
+      controller.abort(new Error(`Caught ${signal}`))
+    }),
   )
-
-  let sseTransport: SSEServerTransport | undefined
-
-  const app = express()
-
-  app.use((req, res, next) => {
-    if (req.path === '/message') {
-      return next()
-    }
-
-    return bodyParser.json()(req, res, next)
+  const code = await runOAuthCommand(args, {
+    env: process.env,
+    stdin: process.stdin,
+    stderr: process.stderr,
+    readFile: (path) => readFileSync(path, 'utf8'),
+    signal: controller.signal,
   })
-
-  app.get('/sse', async (req, res) => {
-    console.log(`[supergateway] New SSE connection from ${req.ip}`)
-
-    sseTransport = new SSEServerTransport(`${BASE_URL}/message`, res)
-    await server.connect(sseTransport)
-
-    sseTransport.onmessage = (msg: JSONRPCMessage) => {
-      const line = JSON.stringify(msg)
-      console.log('[supergateway] SSE -> Child:', line)
-      child.stdin.write(line + '\n')
-    }
-
-    sseTransport.onclose = () => {
-      console.log('[supergateway] SSE connection closed.')
-    }
-
-    sseTransport.onerror = err => {
-      console.error('[supergateway] SSE transport error:', err)
-    }
-  })
-
-  app.post('/message', async (req, res) => {
-    if (sseTransport?.handlePostMessage) {
-      console.log('[supergateway] POST /message -> SSE transport')
-      await sseTransport.handlePostMessage(req, res)
-    } else {
-      res.status(503).send('No SSE connection active')
-    }
-  })
-
-  let buffer = ''
-
-  child.stdout.on('data', (chunk: Buffer) => {
-    buffer += chunk.toString('utf8')
-
-    let lines = buffer.split(/\r?\n/)
-
-    buffer = lines.pop() ?? ''
-
-    for (const line of lines) {
-      if (!line.trim()) continue
-      try {
-        const jsonMsg = JSON.parse(line)
-        console.log('[supergateway] Child -> SSE:', jsonMsg)
-        sseTransport?.send(jsonMsg)
-      } catch {
-        console.error('[supergateway] Child produced non-JSON line:', line)
-      }
-    }
-  })
-
-  child.stderr.on('data', (chunk: Buffer) => {
-    const text = chunk.toString('utf8')
-    console.log('[supergateway] [child stderr]', text)
-  })
-
-  app.listen(PORT, () => {
-    console.log(`[supergateway] Listening on port ${PORT}`)
-    console.log(`  SSE endpoint:   http://localhost:${PORT}/sse`)
-    console.log(`  POST messages:  http://localhost:${PORT}/message`)
-  })
+  // What it said is written out first: a pipe may still be taking it.
+  await new Promise<void>((resolve) =>
+    process.stderr.write('', () => resolve()),
+  )
+  process.exit(code)
 }
 
-main().catch(err => {
-  console.error('[supergateway] Fatal error:', err)
-  process.exit(1)
-})
+async function main() {
+  const args = hideBin(process.argv)
+  if (isOAuthCommand(args)) return account(args.slice(1))
+  const cli = parseCli(args)
+  const cliLogger = getLogger({
+    logLevel: cli.logLevel,
+    logFormat: cli.logFormat,
+    outputTransport: cli.outputTransport as string,
+  })
+  // Warned, never refused: a refusal would stop deployments that start today.
+  for (const warning of unknownArguments(args, cli)) cliLogger.error(warning)
+  const run = invocation(args, cli, cliLogger)
+  // Let Node drain both pipes after --printConfig or --checkConfig.
+  // An immediate process.exit can leave the reader with a partial report.
+  if (!run) return
+  // The gateway-wide settings, which every entry's command line carries alike.
+  const argv = 'argv' in run ? run.argv : run.servers[0].argv
+  // No log line goes to stdout while it carries an entry's MCP messages.
+  const logsBesideStdio = 'servers' in run && run.servers.some(isOnStdio)
+  const loggerFor = (server?: string, logLevel = argv.logLevel) =>
+    getLogger({
+      logLevel,
+      logFormat: argv.logFormat,
+      outputTransport: logsBesideStdio
+        ? 'stdio'
+        : (argv.outputTransport as string),
+      server,
+    })
+  const logger = argv === cli ? cliLogger : loggerFor()
+  const host: Host = {
+    fail: exitWithError,
+    registerShutdown: (cleanup, drainStdin) =>
+      onSignals({ logger, cleanup, drainStdin }),
+    // Alone, the bridge is the process: it exits at once. Beside other
+    // servers it stops them too, as a signal does.
+    bridgeExited: (code, server) =>
+      server === undefined
+        ? process.exit(code)
+        : requestShutdown(`${server} on stdio stopped. Exiting...`, code),
+  }
+  const prepared = prepare(
+    run,
+    argv,
+    { env: process.env, readFile: (path) => readFileSync(path, 'utf8') },
+    { logger, loggerFor, warn: loggerFor(undefined, 'info').error },
+    host,
+  )
+  try {
+    await launch(prepared, host)
+  } catch (err) {
+    logger.error('Fatal error:', err)
+    process.exit(1)
+  }
+
+  // Started only now: the gateway has registered its shutdown, so a launcher
+  // that is already gone stops its children rather than skipping them.
+  const { pid } = prepared.checked
+  if (pid !== undefined)
+    watchProcess(pid, {
+      logger,
+      onExit: () => requestShutdown(`Process ${pid} exited. Exiting...`),
+    })
+}
+
+// `main` catches everything it can reach and exits non-zero, so this promise
+// cannot reject: the handler that used to sit here could never run. `void`
+// records that the floating promise is deliberate.
+void main()
