@@ -10,4 +10,4 @@ do
   export $var
 done
 
-npm start -- --port 8080 --stdio "npx -y $MCP_SERVER"
+exec supergateway --port "${PORT:-8080}" --stdio "npx -y $MCP_SERVER"

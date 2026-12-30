@@ -1,29 +1,10 @@
-FROM node:20-alpine AS base
+FROM ghcr.io/supercorp-ai/supergateway:4.5.0
 
-FROM base AS deps
-WORKDIR /app
+ENV PORT=8080
+EXPOSE 8080
 
-COPY package.json ./
-RUN npm install
-
-FROM base AS builder
-WORKDIR /app
-COPY --from=deps /app/node_modules ./node_modules
-COPY . .
-RUN npm run build
-
-FROM base AS runner
-WORKDIR /app
-
-RUN addgroup --system --gid 1001 nodejs
-RUN adduser --system --uid 1001 nodejs
-
-COPY --from=builder --chown=nodejs:nodejs /app/dist ./dist
-COPY --from=builder --chown=nodejs:nodejs /app/docker-entrypoint.sh ./
-COPY --from=deps --chown=nodejs:nodejs /app/package.json ./
-COPY --from=deps --chown=nodejs:nodejs /app/node_modules ./node_modules
-RUN chmod +x docker-entrypoint.sh
-
-USER nodejs
-
-ENTRYPOINT [ "./docker-entrypoint.sh" ]
+COPY --chmod=755 docker-entrypoint.sh /usr/local/bin/osc-entrypoint.sh
+USER node
+WORKDIR /home/node
+ENTRYPOINT ["/usr/local/bin/osc-entrypoint.sh"]
+CMD []

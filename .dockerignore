@@ -3,3 +3,4 @@
 !.release/supergateway.tgz
 !docker
 !docker/*.Dockerfile
+!docker-entrypoint.sh
